@@ -1,0 +1,6 @@
+{
+  "name": "btw-tools",
+  "description": "/btw side questions that can run commands",
+  "owner": { "name": "Joseph Bertrand" },
+  "plugins": [{ "name": "btw-tools", "source": "./" }]
+}
