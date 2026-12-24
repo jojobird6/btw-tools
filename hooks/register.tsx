@@ -31,8 +31,17 @@ const labelOf = (tool: string, input: Record<string, unknown>) => {
   return detail ? `${tool}: ${String(detail).replace(/\s+/g, ' ').slice(0, 200)}` : tool
 }
 
+// No fill of its own: text is drawn in the terminal's default color, which a dark
+// theme's fill makes unreadable in a light window (one tmux session can show in both).
 const openPane = ($: EngineInterface) =>
-  $.ui.open({ id: PANE, title: 'btw', focus: true, closeOnEscape: true, rows: 20 })
+  $.ui.open({
+    id: PANE,
+    title: 'btw',
+    focus: true,
+    closeOnEscape: true,
+    rows: 20,
+    backgroundColor: 'transparent',
+  })
 
 export const register: Register = on => {
   on('command.run', { command: 'btw' }, async ($, e, next) => {

@@ -12,7 +12,8 @@ test('a question forks at once, shows its work, and stays out of the chat', asyn
   const spawned: unknown[] = []
   let builtin = 0
   let isOver = false
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  const fills: unknown[] = []
+  on('ui.open', (_, e) => { fills.push(e.backgroundColor); return { value: { isPlaced: true } } })
   on('agent.spawn', (_, e) => { spawned.push(e); return { model: 'm', agentId: 'a1' } })
   on('command.run', () => { builtin++; return {} })
   // The test host gives a stubbed spawn no agentId, so the stored run gets it here.
@@ -28,6 +29,7 @@ test('a question forks at once, shows its work, and stays out of the chat', asyn
   on('agent.report', (_, e) => ({ text: e.text }))
 
   await $.command.run(RUN)
+  expect(fills[0]).toBe('transparent')
   expect(builtin).toBe(0)
   expect(spawned.length).toBe(1)
   expect(JSON.stringify(spawned[0]).includes('"subagent_type":"fork"')).toBe(true)
