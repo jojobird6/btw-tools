@@ -13,11 +13,15 @@ export type Run = {
   answer: string
 }
 
-/** An agent forked off a side conversation, whose reports go to the main one. */
-export type Fork = { agentId: string; task: string }
+/** An agent forked off a side conversation, which the user talks to in the main view. */
+export type Fork = {
+  agentId: string
+  /** Its opening turn, which only says it is ready, is over. */
+  isReady: boolean
+}
 
 declare module 'claude-code' {
   interface PluginState {
-    'btw-tools': { runs: Shaped<Run[]>; shown: string; forking: string; forks: Shaped<Fork[]> }
+    'btw-tools': { runs: Shaped<Run[]>; shown: string; forks: Shaped<Fork[]> }
   }
 }

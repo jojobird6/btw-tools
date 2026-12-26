@@ -10,9 +10,7 @@ const FLUSH_MS = 150
 
 const runs = atom({ plugin: 'btw-tools', key: 'runs' } as const, [], { shape: 'runs-1' })
 const shown = atom({ plugin: 'btw-tools', key: 'shown' } as const, '')
-// The run whose Fork field is open, '' for none.
-const forking = atom({ plugin: 'btw-tools', key: 'forking' } as const, '')
-const forks = atom({ plugin: 'btw-tools', key: 'forks' } as const, [], { shape: 'forks-1' })
+const forks = atom({ plugin: 'btw-tools', key: 'forks' } as const, [], { shape: 'forks-2' })
 
 const framed = (question: string) =>
   `This is a side question from the user, asked with /btw while the main conversation carries on without you. ` +
@@ -25,24 +23,15 @@ const followUp = (text: string) =>
   `The user typed this follow-up in the /btw window. Answer it the same way as their first side question.\n\n${text}`
 
 const replyKey = (run: Run) => `reply:${run.id}`
-const forkKey = (run: Run) => `fork:${run.id}`
 
-// The fork starts from the main conversation, which never saw the side one: carry it over.
-const forkPrompt = (run: Run, task: string) => {
-  const exchanges = [...(run.earlier ?? []), { question: run.question, answer: run.answer }]
-    .map(turn => `User: ${turn.question}\n\nAnswer: ${turn.answer.slice(0, 20000) || '(none yet)'}`)
-    .join('\n\n')
-  const calls = run.steps.flatMap(step => (step.kind === 'tool' ? [`- ${step.label} (${step.state})`] : []))
-  return (
-    `The user had a side conversation in the /btw window, and has now forked it into a task of its own for you. ` +
-    `The main conversation carries on without you; do not continue its task. ` +
-    `This is a full task, not a side question: use tools, and change files where the task calls for it. ` +
-    `Your final message is reported to the main conversation, which has not seen the side conversation.\n\n` +
-    `<side_conversation>\n${exchanges}\n</side_conversation>\n\n` +
-    (calls.length > 0 ? `Tool calls behind the last answer (output not included):\n${calls.join('\n')}\n\n` : '') +
-    `The task:\n\n${task}`
-  )
-}
+// The fork copies the side agent, so it has that conversation whole, command output included.
+const FORK_PROMPT =
+  `The user has now forked this side conversation out of the /btw window, into a full-size conversation of its own with you. ` +
+  `They talk to you directly from here on: each message that reaches you is theirs, so answer it in full, over as many turns as they like. ` +
+  `The limits on a side question no longer apply: use tools, and change files where they ask for it. ` +
+  `The main conversation carries on without you; do not continue its task.\n\n` +
+  `The side agent you were copied from carries on too: anything unfinished above is its work, so do not run it again or finish it. ` +
+  `They have not asked you anything new yet. Reply now with one short line saying you are ready to carry on, naming the topic, and use no tools.`
 
 // In a long thread the newest exchange is below the fold: bring its question to the top.
 const showLatest = ($: EngineInterface) =>
@@ -98,25 +87,29 @@ const reply = async ($: EngineInterface, run: Run, typed: string) => {
   }
 }
 
-// Spawned without parentAgentId: a child of the side agent would report to it and stop with it.
-const forkOff = async ($: EngineInterface, run: Run, typed: string) => {
-  const task = typed.trim()
-  if (!task) return
+// Awaited by the key press: the engine moves the main view only while answering the person.
+const forkOff = async ($: EngineInterface, run: Run) => {
   const started = await $.agent
     .spawn({
-      prompt: forkPrompt(run, task),
-      description: `btw fork: ${task.replace(/\s+/g, ' ').slice(0, 40)}`,
+      prompt: FORK_PROMPT,
+      description: `btw fork: ${(run.earlier?.[0]?.question ?? run.question).replace(/\s+/g, ' ').slice(0, 40)}`,
       subagentType: 'fork',
+      parentAgentId: run.agentId,
     })
     .catch((error: unknown) => ({ deny: String(error), agentId: undefined }))
-  if (started.deny !== undefined || !started.agentId) {
+  const { agentId } = started
+  if (started.deny !== undefined || !agentId) {
     $.ui.toast(`Could not fork: ${started.deny ?? 'the fork did not start'}`)
     return
   }
-  const fork: Fork = { agentId: started.agentId, task: task.replace(/\s+/g, ' ').slice(0, 200) }
-  await update($, forks, list => [...list, fork].slice(-50))
-  await update($, forking, id => (id === run.id ? '' : id))
-  $.ui.toast('Forked. It reports to the main chat when done.')
+  await update($, forks, list => [...list, { agentId, isReady: false }].slice(-50))
+  const { deny } = await $.ui.view({ agentId }).catch((error: unknown) => ({ deny: String(error) }))
+  if (deny !== undefined) {
+    $.ui.toast(`Forked, but it could not open: ${deny}. Pick it from the agents list.`)
+    return
+  }
+  await $.ui.close({ id: PANE })
+  $.ui.toast('You are talking to the fork. /btw: back to the main chat; /tasks: reopen the fork.')
 }
 
 export const register: Register = on => {
@@ -130,7 +123,11 @@ export const register: Register = on => {
       await $.ui.close({ id: PANE })
       return next(e)
     }
-    if (!question) return {}
+    if (!question) {
+      // Typed while talking to a fork, it is the way back; Esc there stops a fork at work.
+      await $.ui.view({}).catch(() => {})
+      return {}
+    }
 
     const id = crypto.randomUUID()
     const run: Run = { id, question, status: 'running', steps: [], answer: '' }
@@ -224,26 +221,32 @@ export const register: Register = on => {
   })
 
   // A side answer lives in the window; the main conversation is not told of it.
-  // A fork's is for the main conversation, but the engine hands a plugin's agent's report to
-  // no one: submit it, into the running turn if there is one.
+  // The user reads a fork's in the main view; the main conversation gets it as context for its
+  // next turn, and is not woken for it.
   on('agent.report', async ($, e, next) => {
     const fork = (await read($, forks)).find(one => one.agentId === e.agentId)
     if (fork) {
       const report = await next(e)
       if (report.consumed !== undefined) return report
+      if (!fork.isReady) {
+        await update($, forks, list =>
+          list.map(one => (one.agentId === e.agentId ? { ...one, isReady: true } : one)))
+        return { consumed: 'the fork is ready' }
+      }
       const text =
-        `The background agent the user forked from a /btw side conversation has ${e.status === 'completed' ? 'finished' : e.status}. ` +
-        `This is its report, for you to pass on to the user briefly; the task was the agent's, so do not carry it out again.\n\n` +
-        `<agent_task>${fork.task}</agent_task>\n\n` +
+        `The user is talking to a fork of a /btw side conversation, apart from this one. ` +
+        `For your information only, its latest answer to them; do not act on it or mention it unless it matters to what they ask you.\n\n` +
         (report.warning ? `${report.warning}\n\n` : '') +
-        `<agent_report>\n${report.text || '(empty)'}\n</agent_report>`
-      // The engine refuses a submit made inside this hook: it could wait on the turn the hook holds.
+        `<fork_answer>\n${report.text || '(empty)'}\n</fork_answer>`
+      // After this hook, which holds up the turn it runs in.
       $.clock.after(0, () => {
-        void $.prompt.submit({ text, wait: false }).catch((error: unknown) => {
-          $.ui.toast(`Could not deliver the fork's report: ${String(error)}`)
-        })
+        void $.session
+          .append({ message: { type: 'user', content: [{ type: 'text', text }] } })
+          .catch((error: unknown) => {
+            $.ui.toast(`The main chat did not get the fork's answer: ${String(error)}`)
+          })
       })
-      return { consumed: 'submitted to the main conversation' }
+      return { consumed: 'noted for the main conversation' }
     }
     if (!(await read($, runs)).some(run => run.agentId === e.agentId)) return next(e)
     await change($, run => run.agentId === e.agentId, run => ({
@@ -263,7 +266,6 @@ export const register: Register = on => {
     if (!run) return <Text dimColor>Ask with /btw followed by a question.</Text>
 
     const isRunning = run.status === 'running'
-    const isForking = (await read($, forking)) === run.id
     const tools = run.steps.filter(step => step.kind === 'tool')
     const texts = run.steps.filter(step => step.kind === 'text')
     const lastText = texts[texts.length - 1]?.text ?? ''
@@ -271,17 +273,22 @@ export const register: Register = on => {
     const previous = list[at - 1]
     const following = list[at + 1]
 
+    // Inverse, not a theme color: it stands out in a light and a dark terminal alike.
+    const asked = (question: string) => (
+      <Box marginTop={1}><Text inverse bold> {question} </Text></Box>
+    )
+
     return (
       <Box flexDirection="column">
-        <Text bold maxLines={2}>/btw {run.earlier?.[0]?.question ?? run.question}</Text>
+        <Text inverse bold maxLines={2}> /btw {run.earlier?.[0]?.question ?? run.question} </Text>
         <Box flexDirection="column" overflowY="scroll">
           {(run.earlier ?? []).map((turn, index) => (
             <Box flexDirection="column">
-              {index > 0 && <Text bold>{'> '}{turn.question}</Text>}
+              {index > 0 && asked(turn.question)}
               {turn.answer !== '' && <Markdown text={turn.answer.slice(0, 20000)} />}
             </Box>
           ))}
-          {run.earlier && <Box key={ASK}><Text bold>{'> '}{run.question}</Text></Box>}
+          {run.earlier && <Box key={ASK}>{asked(run.question)}</Box>}
           {(isRunning ? tools.slice(-6) : tools).map(step => (
             <Text dimColor maxLines={1}>
               {step.state === 'running' ? '… ' : step.state === 'failed' ? '✗ ' : '✓ '}
@@ -293,17 +300,7 @@ export const register: Register = on => {
           {run.status === 'failed' && <Text color="error">Failed.</Text>}
           {body !== '' && <Markdown text={body.slice(0, 60000)} />}
         </Box>
-        {isForking && run.agentId && (
-          <Input
-            key={forkKey(run)}
-            label="Fork"
-            placeholder="What should the fork do?"
-            submitLabel="fork"
-            autoFocus
-            onSubmit={value => void forkOff($, run, value)}
-          />
-        )}
-        {!isForking && run.agentId && (
+        {run.agentId && (
           <Input
             key={replyKey(run)}
             label="Reply"
@@ -330,13 +327,9 @@ export const register: Register = on => {
               key="fork"
               hotkey="f"
               plain
-              onPress={async () => {
-                await update($, forking, () => (isForking ? '' : run.id))
-                const key = isForking ? replyKey(run) : forkKey(run)
-                void $.ui.focus({ requestId: PANE, key }).catch(() => {})
-              }}
+              onPress={() => forkOff($, run)}
             >
-              {isForking ? 'cancel fork' : 'fork'}
+              fork
             </Button>
           )}
           {previous && (

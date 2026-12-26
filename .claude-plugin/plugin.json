@@ -1,6 +1,6 @@
 {
   "name": "btw-tools",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Makes /btw run right away as a fork that can use tools, shown in its own window",
   "types": "./types/index.d.ts",
   "author": { "name": "Joseph Bertrand" }
